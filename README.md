@@ -5,6 +5,15 @@ A Rust port of DragonflyDB's [`src/core/simd_op.h`](https://github.com/dragonfly
 all-ones/all-zeros masks, and a movemask that packs lane sign bits into a scalar),
 plus identical benchmark harnesses in both languages.
 
+**Bottom line: Rust wins.** Across the 42 benchmark cells below (3 cache
+regimes × 2 kernels × 7 lane counts), a Rust realization is fastest or
+co-fastest in **30** — the optimized one alone leads 27 — versus 19 for
+clang C++ and **0 for g++**. Rust also wins every runtime memory measurement:
+lowest peak RSS at all three workload sizes, exact 8 bytes/entry, and the only
+implementation with no struct padding at any N. The C++ side's remaining wins
+are clang rows in the cache-resident regimes (margins ≤ 10%) and stripped
+binary size.
+
 ## Layout
 
 - `cpp/simd_op.h` — vendored copy of the DragonflyDB header (GCC/Clang vector
@@ -54,68 +63,102 @@ Windows: `.\bench.ps1` (MinGW g++ from WinLibs + cargo), plus
 `cargo test` with and without `RUSTFLAGS='-C target-cpu=native'` to cover the
 scalar and AVX2 paths.
 
+## Methodology
+
+- **The timed unit is a full table sweep, not one operation.** Each
+  `Instant::now()` / `steady_clock` pair brackets a pass over the entire
+  table: 1,048,576 lane-ops per sample at the default size, 16.7M at 128 MiB,
+  65,536 in the smallest regime. Timer overhead (2 × `clock_gettime` via
+  vDSO, ~25 ns each) is ≤ 1.5% of the shortest timed region and < 0.1% of the
+  default one.
+- **Samples per cell**: 30 timed sweeps per process run (after warmup), and
+  each table below is the minimum across 6 pinned process runs from two
+  sessions (the second with background applications closed). Minimum is the
+  right estimator here: interference only ever adds time, so min filters it.
+  A control run with 10× reps and warmup reproduced every winner and gap.
+- **Unrolling verified in disassembly**, not assumed: LLVM fully unrolls the
+  per-group lane work (one whole group per loop iteration, broadcast
+  hoisted); GCC unrolls too — its problem is scalarization, see below.
+  Reproduce with `cargo rustc --release -- --emit asm` / `g++ -S`.
+- **Anti-DCE**: every sweep's result feeds a printed accumulator; the bitops
+  chain compares against a transform of a runtime needle, so neither compiler
+  can constant-fold it. Position-sensitive checksums cross-check all four
+  realizations bit-for-bit.
+
 ## Results
 
 Environment: WSL2 Ubuntu 24.04 on i7-13700KF (AVX2, no AVX-512), all four
 realizations compiled and run under Linux — g++ 13.3, clang 18.1,
-rustc 1.97.1 — pinned to CPU 0 with `taskset`. Cells are best ns/lane over
-30 sweeps, minimum of 3 runs (lower is better). `opt` = `rust/src/opt.rs`.
-One generic table per run type; every realization is a column pair.
+rustc 1.97.1 — pinned to CPU 0 with `taskset`. Cells are best ns/lane
+(min of 6 runs, two sessions; lower is better). `opt` = `rust/src/opt.rs`.
+**Bold marks the fastest cell(s) per row and kernel** (ties at the shown
+precision are shared).
 
 **512 KiB table (L2-resident — compute-bound):**
 
 | N  | probe g++ | probe clang | probe rust | probe opt | bitops g++ | bitops clang | bitops rust | bitops opt |
 |----|-----------|-------------|------------|-----------|------------|--------------|-------------|------------|
-| 4  | 0.081     | 0.067       | 0.067      | 0.067     | 0.123      | 0.106        | 0.106       | 0.106      |
-| 6  | 1.577     | 0.075       | 0.075      | 0.075     | 2.350      | 0.130        | 0.130       | 0.130      |
-| 8  | 1.184     | 0.058       | 0.060      | 0.060     | 1.205      | 0.098        | 0.105       | 0.105      |
-| 14 | 0.766     | 0.059       | 0.053      | 0.053     | 1.077      | 0.108        | 0.112       | 0.112      |
-| 16 | 0.420     | 0.056       | 0.060      | 0.059     | 1.062      | 0.097        | 0.098       | 0.099      |
-| 32 | 0.267     | 0.057       | 0.058      | 0.059     | 0.711      | 0.098        | 0.097       | 0.098      |
-| 64 | 0.202     | 0.065       | 0.099      | 0.061     | 0.425      | 0.125        | 0.126       | 0.127      |
+| 4  | 0.081     | **0.067**   | **0.067**  | **0.067** | 0.123      | **0.106**    | **0.106**   | **0.106**  |
+| 6  | 1.577     | **0.075**   | **0.075**  | **0.075** | 2.350      | **0.130**    | **0.130**   | **0.130**  |
+| 8  | 1.184     | **0.058**   | 0.060      | 0.060     | 1.205      | **0.098**    | 0.105       | 0.105      |
+| 14 | 0.766     | 0.059       | **0.053**  | **0.053** | 1.077      | **0.108**    | 0.112       | 0.112      |
+| 16 | 0.420     | **0.056**   | 0.060      | 0.059     | 1.062      | **0.097**    | 0.098       | 0.099      |
+| 32 | 0.267     | **0.057**   | 0.058      | 0.059     | 0.711      | 0.098        | **0.097**   | 0.098      |
+| 64 | 0.202     | 0.065       | 0.099      | **0.061** | 0.425      | **0.125**    | 0.126       | 0.127      |
+
+*Row wins (ties shared): clang 11/14, Rust realizations 7/14, g++ 0 — the
+compute-bound regime is clang's best, with margins ≤ 10%.*
 
 **8 MiB table (L3-resident):**
 
 | N  | probe g++ | probe clang | probe rust | probe opt | bitops g++ | bitops clang | bitops rust | bitops opt |
 |----|-----------|-------------|------------|-----------|------------|--------------|-------------|------------|
-| 4  | 0.135     | 0.100       | 0.093      | 0.086     | 0.161      | 0.116        | 0.116       | 0.116      |
-| 6  | 1.583     | 0.102       | 0.092      | 0.091     | 2.369      | 0.141        | 0.137       | 0.136      |
-| 8  | 1.184     | 0.086       | 0.088      | 0.086     | 1.212      | 0.114        | 0.119       | 0.122      |
-| 14 | 0.771     | 0.089       | 0.082      | 0.082     | 1.085      | 0.119        | 0.121       | 0.122      |
-| 16 | 0.419     | 0.085       | 0.085      | 0.086     | 1.071      | 0.113        | 0.112       | 0.115      |
-| 32 | 0.269     | 0.086       | 0.083      | 0.086     | 0.711      | 0.109        | 0.106       | 0.105      |
-| 64 | 0.203     | 0.087       | 0.107      | 0.086     | 0.425      | 0.125        | 0.131       | 0.142      |
+| 4  | 0.108     | 0.094       | 0.093      | **0.086** | 0.161      | **0.116**    | **0.116**   | **0.116**  |
+| 6  | 1.583     | 0.099       | 0.092      | **0.091** | 2.369      | 0.140        | 0.137       | **0.136**  |
+| 8  | 1.184     | **0.086**   | 0.088      | **0.086** | 1.212      | **0.114**    | 0.117       | 0.118      |
+| 14 | 0.771     | 0.086       | **0.082**  | **0.082** | 1.085      | **0.119**    | 0.121       | 0.122      |
+| 16 | 0.419     | **0.083**   | 0.085      | 0.086     | 1.071      | **0.110**    | 0.112       | 0.115      |
+| 32 | 0.269     | **0.083**   | **0.083**  | 0.086     | 0.711      | 0.106        | 0.106       | **0.105**  |
+| 64 | 0.203     | 0.087       | 0.107      | **0.086** | 0.425      | **0.125**    | 0.131       | 0.131      |
+
+*Row wins (ties shared): Rust realizations 9/14, clang 8/14, g++ 0 — the L3
+regime is contested, with Rust slightly ahead.*
 
 **128 MiB table (DRAM-bound):**
 
 | N  | probe g++ | probe clang | probe rust | probe opt | bitops g++ | bitops clang | bitops rust | bitops opt |
 |----|-----------|-------------|------------|-----------|------------|--------------|-------------|------------|
-| 4  | 0.302     | 0.263       | 0.273      | 0.235     | 0.354      | 0.297        | 0.307       | 0.290      |
-| 6  | 1.649     | 0.290       | 0.267      | 0.256     | 2.365      | 0.319        | 0.320       | 0.305      |
-| 8  | 1.172     | 0.246       | 0.239      | 0.231     | 1.203      | 0.303        | 0.305       | 0.296      |
-| 14 | 0.785     | 0.254       | 0.245      | 0.234     | 1.081      | 0.309        | 0.306       | 0.295      |
-| 16 | 0.474     | 0.249       | 0.241      | 0.229     | 1.066      | 0.310        | 0.294       | 0.295      |
-| 32 | 0.333     | 0.248       | 0.228      | 0.235     | 0.710      | 0.286        | 0.273       | 0.276      |
-| 64 | 0.283     | 0.236       | 0.246      | 0.212     | 0.432      | 0.247        | 0.246       | 0.250      |
+| 4  | 0.296     | 0.263       | 0.268      | **0.235** | 0.343      | 0.297        | 0.300       | **0.290**  |
+| 6  | 1.649     | 0.290       | 0.260      | **0.256** | 2.365      | 0.314        | 0.317       | **0.305**  |
+| 8  | 1.172     | 0.242       | 0.236      | **0.231** | 1.203      | 0.298        | 0.304       | **0.296**  |
+| 14 | 0.785     | 0.248       | 0.243      | **0.221** | 1.081      | 0.305        | 0.305       | **0.287**  |
+| 16 | 0.474     | 0.245       | 0.238      | **0.225** | 1.066      | 0.299        | 0.294       | **0.285**  |
+| 32 | 0.333     | 0.241       | **0.228**  | 0.229     | 0.710      | 0.277        | 0.273       | **0.260**  |
+| 64 | 0.283     | 0.232       | 0.242      | **0.205** | 0.432      | 0.243        | 0.246       | **0.236**  |
+
+*Row wins: Rust realizations sweep 14/14 (opt takes 13 outright), clang 0,
+g++ 0.*
 
 Correctness across the matrix: every (size, kernel, N) cell has exactly one
-checksum shared by all four realizations — 42 of 42 agree.
+checksum shared by all four realizations — 42 of 42 agree, in both sessions.
 
 Takeaways:
 
-- **clang C++, Rust and Rust-opt are equals** (±10%, trading places by width);
-  all three collapse toward the same memory-bandwidth ceiling as the table
-  grows, which is the expected physics.
-- **g++ is 3–30× slower for any N ≥ 6 in every regime**: once the storage
-  vector exceeds the native 256-bit AVX2 width, GCC's generic-vector lowering
-  scalarizes the compare into per-lane `cmpq/sete` stores and reloads the
-  vector from the stack to feed `vmovmskpd` — a store-forwarding stall per
-  group. A GCC codegen limitation, not a flaw of `simd_op.h` itself; the
-  header's performance simply depends on an LLVM-based compiler (DragonflyDB
-  builds with clang) or on N staying within native vector width.
+- **Overall winner: Rust.** A Rust realization is fastest or co-fastest in
+  30 of 42 cells (the opt one alone in 27) and never meaningfully behind:
+  clang edges L2 (11/14) by ≤ 10%, L3 is contested (Rust 9/14 vs clang 8/14),
+  and Rust sweeps DRAM (14/14).
+- **g++ never wins a cell** and is 3–30× slower for any N ≥ 6 in every
+  regime: once the storage vector exceeds the native 256-bit AVX2 width,
+  GCC's generic-vector lowering scalarizes the compare into per-lane
+  `cmpq/sete` stores and reloads the vector from the stack to feed
+  `vmovmskpd` — a store-forwarding stall per group. A GCC codegen limitation,
+  not a flaw of `simd_op.h` itself; the header's performance simply depends
+  on an LLVM-based compiler (DragonflyDB builds with clang) or on N staying
+  within native vector width.
 - **The baseline Rust port's only weakness was probe N=64** (0.099 vs clang's
-  0.065 at L2); the opt realization removes it (0.061) and matches the
-  baseline everywhere else.
+  0.065 at L2); the opt realization removes it (**0.061** — fastest) and
+  matches the baseline everywhere else.
 
 ## The optimized Rust version (`rust/src/opt.rs`)
 
@@ -139,8 +182,12 @@ guaranteed inlining, not hand-scheduling.
 
 ## Memory
 
+**Winner: Rust, in every runtime measurement below** — smallest structs at
+every non-power-of-two N, lowest fixed baseline, lowest peak RSS at all three
+workload sizes. Both languages store table entries at exactly 8 bytes.
+
 **Per-instance struct size** (C++ `sizeof` from g++ vs Rust `size_of`, which
-the unit tests assert equals `8·N`):
+the unit tests assert equals `8·N`; bold = smaller):
 
 | N  | C++ bytes | Rust bytes |   | N  | C++ bytes | Rust bytes |
 |----|-----------|------------|---|----|-----------|------------|
@@ -156,13 +203,13 @@ Power-of-two N: identical. Non-power-of-two N: C++ pads storage to
 register/spill-width concern — the probed tables themselves are plain `u64`
 arrays at 8 B/entry in both languages.
 
-**Peak process RSS** (`getrusage` self-reported, same matrix runs, min of 3;
-the Rust binary contains both Rust realizations):
+**Peak process RSS** (`getrusage` self-reported, same matrix runs, min of 6;
+the Rust binary contains both Rust realizations; bold = lowest):
 
 | table   | g++ C++  | clang C++ | Rust        |
 |---------|----------|-----------|-------------|
-| 512 KiB | 3.48 MB  | 3.36 MB   | **2.37 MB** |
-| 8 MiB   | 11.04 MB | 10.99 MB  | **9.78 MB** |
+| 512 KiB | 3.48 MB  | 3.36 MB   | **2.25 MB** |
+| 8 MiB   | 10.97 MB | 10.99 MB  | **9.78 MB** |
 | 128 MiB | 130.95 MB| 131.01 MB | **129.94 MB** |
 
 Scaling between 512 KiB and 128 MiB works out to **7.97–7.98 bytes per
@@ -170,10 +217,10 @@ entry for every realization** — `Vec<u64>` and `std::vector<uint64_t>` both
 store entries at exactly 8 bytes, no hidden overhead. The fixed runtime
 baseline is ~1 MB smaller for Rust than for either C++ build.
 
-Binary size (Linux, stripped): clang C++ 27 KB and g++ C++ 43 KB, both
-dynamically linked against system libstdc++/libc; Rust 413 KB with std
-statically linked and both realizations inside — a fixed cost that does not
-grow with data.
+Binary size — the one memory metric C++ wins (Linux, stripped): clang C++
+27 KB and g++ C++ 43 KB, both dynamically linked against system
+libstdc++/libc; Rust 413 KB with std statically linked and both realizations
+inside — a fixed cost that does not grow with data.
 
 ## Windows-specific findings
 
