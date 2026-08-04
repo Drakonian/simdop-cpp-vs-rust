@@ -3,6 +3,13 @@ name = "simd_op"
 version = "0.1.0"
 edition = "2024"
 
+# Allocator parity for the OAHSet twin benchmark: the C++ side allocates entry
+# blobs through mimalloc (dragonfly's allocator), so the Rust bench binary uses
+# it as global allocator too. Linux-only (benchmarks run under WSL2); the
+# library itself has no dependencies.
+[target.'cfg(target_os = "linux")'.dependencies]
+mimalloc = { version = "0.1", default-features = false }
+
 [profile.release]
 opt-level = 3
 lto = "thin"
