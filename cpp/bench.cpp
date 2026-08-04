@@ -17,6 +17,8 @@
 // clang-format off
 #include <psapi.h>
 // clang-format on
+#else
+#include <sys/resource.h>
 #endif
 
 namespace {
@@ -162,6 +164,12 @@ void ReportPeakMemory() {
     std::printf("lang=cpp  peak_working_set_bytes=%zu peak_commit_bytes=%zu\n",
                 static_cast<std::size_t>(pmc.PeakWorkingSetSize),
                 static_cast<std::size_t>(pmc.PeakPagefileUsage));
+  }
+#else
+  rusage ru{};
+  if (getrusage(RUSAGE_SELF, &ru) == 0) {
+    // ru_maxrss is in kilobytes on Linux.
+    std::printf("lang=cpp  peak_rss_bytes=%lld\n", static_cast<long long>(ru.ru_maxrss) * 1024);
   }
 #endif
 }

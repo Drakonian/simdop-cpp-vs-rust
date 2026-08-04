@@ -34,6 +34,8 @@
 //! and in `[2, 64]`. Violations are compile-time errors (reported when the
 //! offending instantiation is codegenned).
 
+pub mod opt;
+
 use core::array;
 use core::ops::{BitAnd, BitOr, Not, Shr};
 

@@ -8,21 +8,28 @@ plus identical benchmark harnesses in both languages.
 ## Layout
 
 - `cpp/simd_op.h` — vendored copy of the DragonflyDB header (GCC/Clang vector
-  extensions; does not compile with MSVC, hence the MinGW toolchain).
+  extensions; does not compile with MSVC).
 - `cpp/bench.cpp` — C++ benchmark harness.
-- `rust/src/lib.rs` — the Rust port: `SimdOp<const N: usize>` over `u64` lanes,
-  `#[repr(transparent)]` around `[u64; N]` (exactly 8 bytes per entry, no
-  padding — asserted in tests). Portable ops are plain array code that LLVM
-  auto-vectorizes; `msbs()` is hand-written per ISA exactly like the C++:
-  AVX2 `vmovmskpd` per 256-bit group (+128-bit tail), NEON `vshrn` trick,
+- `rust/src/lib.rs` — the baseline Rust port: `SimdOp<const N: usize>` over
+  `u64` lanes, `#[repr(transparent)]` around `[u64; N]` (exactly 8 bytes per
+  entry, no padding — asserted in tests). Portable ops are plain array code
+  that LLVM auto-vectorizes; `msbs()` is hand-written per ISA exactly like the
+  C++: AVX2 `vmovmskpd` per 256-bit group (+128-bit tail), NEON `vshrn` trick,
   scalar fallback. Unit tests cover every even N in [2, 64] against a scalar
   reference, on both the scalar and AVX2 paths.
+- `rust/src/opt.rs` — third realization: same semantics, layout and API as the
+  baseline, tuned after profiling it (see "The optimized Rust version"). The
+  tests cross-check every operation against the baseline.
 - `rust/src/bin/bench.rs` — Rust benchmark harness, line-for-line equivalent to
   `bench.cpp`: same splitmix64 PRNG and seed, same table, same needles, same
   kernels and rep structure. The printed `acc`/`checksum` values must match the
   C++ binary exactly (they do — this is the cross-language correctness check).
-- `bench.ps1` — builds both with equivalent flags and runs them pinned to one
-  P-core at High priority.
+  Both Rust implementations run through the same generic kernels, printed as
+  `lang=rust` and `lang=rust_opt`. `argv[1]` overrides the table length.
+- `bench-wsl.sh` — builds every realization natively under Linux (WSL2) and
+  runs the full matrix pinned to CPU 0. This is what produced the tables below.
+- `bench.ps1` — Windows-native equivalent (MinGW g++ + cargo), kept for
+  cross-OS spot checks.
 
 ## Design notes on the port
 
@@ -39,76 +46,101 @@ plus identical benchmark harnesses in both languages.
 
 ## Building and running
 
-Requirements: Rust (any recent stable; installed via rustup with the
-`x86_64-pc-windows-gnu` host here) and a GCC or Clang that supports vector
-extensions (WinLibs MinGW via `winget install BrechtSanders.WinLibs.POSIX.UCRT`).
+Linux / WSL2 (primary): needs g++, clang++ and rustup (`bash bench-wsl.sh`
+prints versions, builds all realizations with `-O3 -march=native` /
+`-C target-cpu=native`, runs the Rust test suite, then the whole matrix).
 
-```powershell
-.\bench.ps1              # builds (cargo --release + g++ -O3 -march=native) and runs both
-.\bench.ps1 -SkipBuild   # just re-run
-cargo test --manifest-path rust\Cargo.toml                             # scalar msbs path
-$env:RUSTFLAGS='-C target-cpu=native'; cargo test --release --manifest-path rust\Cargo.toml  # AVX2 path
-```
+Windows: `.\bench.ps1` (MinGW g++ from WinLibs + cargo), plus
+`cargo test` with and without `RUSTFLAGS='-C target-cpu=native'` to cover the
+scalar and AVX2 paths.
 
-## Windows-specific findings (i7-13700KF, AVX2)
+## Results
 
-- **MinGW GCC bug**: g++ 16.1 crashes (0xC0000005) on any N ≥ 6 config because
-  it spills YMM registers with `vmovdqa` to a stack it only aligns to 16 bytes.
-  `bench.ps1` works around it with `-Wa,-muse-unaligned-vector-move`. Not an
-  issue for the Rust/LLVM binary, and not an issue on Linux.
-- **GCC scalarizes wider-than-native generic vectors**: for `kVecLanes >= 8`
-  (any N ≥ 6, where the storage vector exceeds the 256-bit AVX2 width) GCC 16.1
-  compiles the lane compare as 8+ scalar `cmpq/sete` sequences that are stored
-  to the stack and re-loaded as a vector just to feed `vmovmskpd` — a
-  store-forwarding stall per group. Rust/LLVM splits the same computation into
-  proper `vpcmpeqq`+`vmovmskpd` pairs at every width. This is why C++ falls off
-  a cliff for N ≥ 6 in the results below while Rust stays flat.
+Environment: WSL2 Ubuntu 24.04 on i7-13700KF (AVX2, no AVX-512), all four
+realizations compiled and run under Linux — g++ 13.3, clang 18.1,
+rustc 1.97.1 — pinned to CPU 0 with `taskset`. Cells are best ns/lane over
+30 sweeps, minimum of 3 runs (lower is better). `opt` = `rust/src/opt.rs`.
+One generic table per run type; every realization is a column pair.
 
-## Results (2026-08-04, i7-13700KF, pinned to one P-core)
+**512 KiB table (L2-resident — compute-bound):**
 
-`probe` kernel, best ns/lane over 30 sweeps of an 8 MiB table (lower is
-better). GCC-Linux is the same `bench.cpp` under WSL2 Ubuntu (g++ 13.3,
-`taskset -c 0`); the rest are Windows binaries.
+| N  | probe g++ | probe clang | probe rust | probe opt | bitops g++ | bitops clang | bitops rust | bitops opt |
+|----|-----------|-------------|------------|-----------|------------|--------------|-------------|------------|
+| 4  | 0.081     | 0.067       | 0.067      | 0.067     | 0.123      | 0.106        | 0.106       | 0.106      |
+| 6  | 1.577     | 0.075       | 0.075      | 0.075     | 2.350      | 0.130        | 0.130       | 0.130      |
+| 8  | 1.184     | 0.058       | 0.060      | 0.060     | 1.205      | 0.098        | 0.105       | 0.105      |
+| 14 | 0.766     | 0.059       | 0.053      | 0.053     | 1.077      | 0.108        | 0.112       | 0.112      |
+| 16 | 0.420     | 0.056       | 0.060      | 0.059     | 1.062      | 0.097        | 0.098       | 0.099      |
+| 32 | 0.267     | 0.057       | 0.058      | 0.059     | 0.711      | 0.098        | 0.097       | 0.098      |
+| 64 | 0.202     | 0.065       | 0.099      | 0.061     | 0.425      | 0.125        | 0.126       | 0.127      |
 
-| N  | C++ g++ 16.1 (Win) | C++ g++ 13.3 (Linux) | C++ clang 19 (Win) | Rust 1.97 |
-|----|--------------------|----------------------|--------------------|-----------|
-| 4  | 0.130              | 0.134                | 0.118              | 0.118     |
-| 6  | 1.549              | 1.536                | 0.130              | 0.125     |
-| 8  | 1.135              | 1.147                | 0.103              | 0.101     |
-| 14 | 0.959              | 0.744                | 0.121              | 0.098     |
-| 16 | 0.510              | 0.410                | 0.102              | 0.096     |
-| 32 | 0.310              | 0.263                | 0.101              | 0.123     |
-| 64 | 0.226              | 0.198                | 0.099              | 0.121     |
+**8 MiB table (L3-resident):**
 
-The `bitops` kernel shows the same shape (Rust 0.12–0.15 ns/lane at every N,
-clang equivalent, GCC 0.15 at N=4 then 0.4–2.3 for N ≥ 6).
+| N  | probe g++ | probe clang | probe rust | probe opt | bitops g++ | bitops clang | bitops rust | bitops opt |
+|----|-----------|-------------|------------|-----------|------------|--------------|-------------|------------|
+| 4  | 0.135     | 0.100       | 0.093      | 0.086     | 0.161      | 0.116        | 0.116       | 0.116      |
+| 6  | 1.583     | 0.102       | 0.092      | 0.091     | 2.369      | 0.141        | 0.137       | 0.136      |
+| 8  | 1.184     | 0.086       | 0.088      | 0.086     | 1.212      | 0.114        | 0.119       | 0.122      |
+| 14 | 0.771     | 0.089       | 0.082      | 0.082     | 1.085      | 0.119        | 0.121       | 0.122      |
+| 16 | 0.419     | 0.085       | 0.085      | 0.086     | 1.071      | 0.113        | 0.112       | 0.115      |
+| 32 | 0.269     | 0.086       | 0.083      | 0.086     | 0.711      | 0.109        | 0.106       | 0.105      |
+| 64 | 0.203     | 0.087       | 0.107      | 0.086     | 0.425      | 0.125        | 0.131       | 0.142      |
+
+**128 MiB table (DRAM-bound):**
+
+| N  | probe g++ | probe clang | probe rust | probe opt | bitops g++ | bitops clang | bitops rust | bitops opt |
+|----|-----------|-------------|------------|-----------|------------|--------------|-------------|------------|
+| 4  | 0.302     | 0.263       | 0.273      | 0.235     | 0.354      | 0.297        | 0.307       | 0.290      |
+| 6  | 1.649     | 0.290       | 0.267      | 0.256     | 2.365      | 0.319        | 0.320       | 0.305      |
+| 8  | 1.172     | 0.246       | 0.239      | 0.231     | 1.203      | 0.303        | 0.305       | 0.296      |
+| 14 | 0.785     | 0.254       | 0.245      | 0.234     | 1.081      | 0.309        | 0.306       | 0.295      |
+| 16 | 0.474     | 0.249       | 0.241      | 0.229     | 1.066      | 0.310        | 0.294       | 0.295      |
+| 32 | 0.333     | 0.248       | 0.228      | 0.235     | 0.710      | 0.286        | 0.273       | 0.276      |
+| 64 | 0.283     | 0.236       | 0.246      | 0.212     | 0.432      | 0.247        | 0.246       | 0.250      |
+
+Correctness across the matrix: every (size, kernel, N) cell has exactly one
+checksum shared by all four realizations — 42 of 42 agree.
 
 Takeaways:
 
-- **Rust ≈ clang C++ everywhere** (same LLVM backend; ±20% from different
-  unroll choices — Rust a bit faster at N=8–16, clang at N=32–64). Both stay
-  flat at ~0.1 ns/lane regardless of lane count.
-- **GCC (both OSes) is 5–15× slower for any N ≥ 6**: once the storage vector
-  exceeds the native 256-bit AVX2 width, GCC's generic-vector lowering
+- **clang C++, Rust and Rust-opt are equals** (±10%, trading places by width);
+  all three collapse toward the same memory-bandwidth ceiling as the table
+  grows, which is the expected physics.
+- **g++ is 3–30× slower for any N ≥ 6 in every regime**: once the storage
+  vector exceeds the native 256-bit AVX2 width, GCC's generic-vector lowering
   scalarizes the compare into per-lane `cmpq/sete` stores and reloads the
   vector from the stack to feed `vmovmskpd` — a store-forwarding stall per
-  group. This is a GCC codegen limitation, not a flaw in `simd_op.h` itself;
-  it simply means the header's performance depends heavily on the compiler
-  being LLVM-based (DragonflyDB officially builds with clang) or on N staying
-  within native vector width.
-- **Memory**: see the dedicated section below — Rust is (marginally) lowest
-  in every measurement, and both languages store table entries at exactly
-  8 bytes with zero per-entry overhead.
-- All `acc`/`checksum` values are identical across all four binaries, i.e. the
-  Rust port is bit-for-bit behavior-identical to the C++ original.
+  group. A GCC codegen limitation, not a flaw of `simd_op.h` itself; the
+  header's performance simply depends on an LLVM-based compiler (DragonflyDB
+  builds with clang) or on N staying within native vector width.
+- **The baseline Rust port's only weakness was probe N=64** (0.099 vs clang's
+  0.065 at L2); the opt realization removes it (0.061) and matches the
+  baseline everywhere else.
+
+## The optimized Rust version (`rust/src/opt.rs`)
+
+Profiling the baseline showed exactly one real weakness: at N=64 LLVM refused
+to inline the 64-lane compare (Rust's array formulation reaches the inliner as
+~64 scalar ops, unlike a GCC vector-extension compare, which is a single IR
+op), leaving a function call per group that returns its 512-byte mask through
+the stack. The opt version fixes that and nothing else: `eq_mask` is explicit
+AVX2 (`vpcmpeqq` per group, tiny IR) and the hot methods are
+`#[inline(always)]`; `msbs()` deliberately keeps the baseline's plain movemask
+chain.
+
+Two "clever" variants were tried and measured *worse*, which is its own
+finding: hand-written saturating-pack fusion (LLVM re-canonicalizes the pack
+intrinsics with `vpmaxsd`/`vpminsd` clamps it can't prove redundant) and
+pairwise `a | (b << 4)` mask combining (LLVM fuses every pair into its
+pack+`vpermq`+`vmovmskps` pattern, funneling all groups through the single
+shuffle port; its own mixed lowering of the plain chain balances execution
+ports better). Lesson: against LLVM, the winning move is small IR and
+guaranteed inlining, not hand-scheduling.
 
 ## Memory
 
-Three layers, all measured (each binary self-reports peak working set and
-peak commit via `GetProcessMemoryInfo`; the table length is `argv[1]`):
-
-**Per-instance struct size** (C++ `sizeof` from g++ 16.1 vs Rust `size_of`,
-which the unit tests assert equals `8·N`):
+**Per-instance struct size** (C++ `sizeof` from g++ vs Rust `size_of`, which
+the unit tests assert equals `8·N`):
 
 | N  | C++ bytes | Rust bytes |   | N  | C++ bytes | Rust bytes |
 |----|-----------|------------|---|----|-----------|------------|
@@ -121,22 +153,39 @@ which the unit tests assert equals `8·N`):
 
 Power-of-two N: identical. Non-power-of-two N: C++ pads storage to
 `bit_ceil(N)` lanes (up to +60% at N=10/40); Rust needs no padding. Mostly a
-register/spill-width concern — the probed tables themselves are plain
-`u64` arrays at 8 B/entry in both languages.
+register/spill-width concern — the probed tables themselves are plain `u64`
+arrays at 8 B/entry in both languages.
 
-**Process peak (working set / commit)** at three table sizes:
+**Peak process RSS** (`getrusage` self-reported, same matrix runs, min of 3;
+the Rust binary contains both Rust realizations):
 
-| table          | C++ g++ (static) | C++ clang (DLLs) | Rust (static)      |
-|----------------|------------------|------------------|--------------------|
-| 32 KiB         | 3.96 / 0.69 MB   | 4.38 / 0.91 MB   | **3.88 / 0.67 MB** |
-| 8 MiB          | 12.32 / 9.14 MB  | 12.72 / 9.29 MB  | **12.26 / 9.06 MB**|
-| 128 MiB        | 138.14 / 135.14 MB | 138.57 / 135.37 MB | **138.09 / 135.18 MB** |
+| table   | g++ C++  | clang C++ | Rust        |
+|---------|----------|-----------|-------------|
+| 512 KiB | 3.48 MB  | 3.36 MB   | **2.37 MB** |
+| 8 MiB   | 11.04 MB | 10.99 MB  | **9.78 MB** |
+| 128 MiB | 130.95 MB| 131.01 MB | **129.94 MB** |
 
-**Scaling**: (commit@128MiB − commit@32KiB) / entries = 8.01 bytes/entry for
-every binary — `Vec<u64>` and `std::vector<uint64_t>` both store entries at
-exactly 8 bytes, no hidden overhead. The fixed runtime baseline is ~0.7 MB
-commit for both static binaries (Rust ~25 KB lower); clang's higher numbers
-are just the non-static build loading the MinGW runtime DLLs.
+Scaling between 512 KiB and 128 MiB works out to **7.97–7.98 bytes per
+entry for every realization** — `Vec<u64>` and `std::vector<uint64_t>` both
+store entries at exactly 8 bytes, no hidden overhead. The fixed runtime
+baseline is ~1 MB smaller for Rust than for either C++ build.
 
-Static binary size: Rust 458 KB vs g++ 350 KB (~108 KB more for Rust's
-panic/formatting machinery).
+Binary size (Linux, stripped): clang C++ 27 KB and g++ C++ 43 KB, both
+dynamically linked against system libstdc++/libc; Rust 413 KB with std
+statically linked and both realizations inside — a fixed cost that does not
+grow with data.
+
+## Windows-specific findings
+
+The same matrix was originally run with Windows-native binaries (WinLibs
+MinGW g++ 16.1, clang 19, rustc GNU target); relative results matched the
+Linux tables above. Two Windows-only pitfalls are worth recording:
+
+- **MinGW GCC AVX bug**: g++ binaries crash (0xC0000005) on any N ≥ 6 config
+  because GCC spills YMM registers with `vmovdqa` to a stack it only aligns
+  to 16 bytes. `bench.ps1` works around it with
+  `-Wa,-muse-unaligned-vector-move`. Not an issue for clang or Rust binaries,
+  nor on Linux.
+- **Timer quantum**: Windows' 100 ns tick quantizes sweeps under ~1 µs, so
+  small-table runs need longer sweeps there; Linux `clock_gettime` does not
+  have this problem.
