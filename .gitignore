@@ -1,0 +1,9 @@
+# Cargo build artifacts (Cargo.lock is kept: this workspace builds a binary)
+rust/target/
+
+# Compiled C++ binaries and intermediates
+*.exe
+*.o
+*.obj
+*.s
+*.pdb
