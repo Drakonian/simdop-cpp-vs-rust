@@ -14,10 +14,27 @@ implementation with no struct padding at any N. The C++ side's remaining wins
 are clang rows in the cache-resident regimes (margins ≤ 10%) and stripped
 binary size.
 
-## Build flags
+## Toolchain versions and build flags
 
-Every measured binary in this README was built with these flags (the scripts
-in the repo are the source of truth: `bench-wsl.sh`, `cpp/oah/build-wsl.sh`,
+All canonical results were produced under WSL2 Ubuntu 24.04 with:
+
+| toolchain / library | version |
+|---------------------|---------|
+| g++                 | 13.3.0 (Ubuntu 13.3.0-6ubuntu2~24.04.1) |
+| clang++             | 18.1.3 (Ubuntu 1ubuntu1) |
+| rustc / cargo       | 1.97.1 (8bab26f4f 2026-07-14), stable |
+| mimalloc            | 2.1.2 (libmimalloc-dev 2.1.2+ds-2) |
+| google benchmark    | 1.8.3 (libbenchmark-dev 1.8.3-3) |
+| googletest          | 1.14.0 (libgtest-dev 1.14.0-1) |
+| abseil              | 20220623.1 (libabsl-dev, Ubuntu) |
+| mimalloc (Rust twin bench) | `mimalloc` crate 0.1 (libmimalloc-sys 0.1.49, builds its own mimalloc) |
+
+The Windows-native spot-check runs (`bench.ps1`) used WinLibs MinGW g++
+16.1.0 (ucrt-posix-seh r3), WinLibs clang 19.1.1, and the same rustc 1.97.1
+(`x86_64-pc-windows-gnu`).
+
+Every measured binary was built with these flags (the scripts in the repo are
+the source of truth: `bench-wsl.sh`, `cpp/oah/build-wsl.sh`,
 `oah-bench-wsl.sh`, `bench.ps1`):
 
 | binary | flags |
