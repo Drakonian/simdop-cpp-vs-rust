@@ -291,6 +291,27 @@ sizes vs exact requested bytes — Rust reports *less* because it counts no
 allocator rounding), `set_used` differs by Vec's growth policy vs the C++
 vector's, and peak RSS is within 3% either way.
 
+**OAHSet memory after 32,000 inserts** (same run; `obj_used` = entry blobs as
+the set itself accounts them, `set_used` = bucket array + collision vectors;
+bold = smaller):
+
+| klen | obj_used C++ | obj_used Rust | physical bytes/entry (both) | set_used C++ | set_used Rust |
+|------|--------------|---------------|------------------------------|--------------|----------------|
+| 10   | 512,000      | **320,000**   | 16                           | **268,544**  | 329,744        |
+| 100  | 3,072,000    | **2,880,000** | 96                           | **268,448**  | 329,648        |
+| 1000 | 32,768,000   | **32,064,000**| 1024                         | **268,656**  | 329,856        |
+
+Reading this table needs its two caveats: the `obj_used` columns describe
+**byte-identical blobs** (klen=10 entry = 1 header + 9 packed bytes) — C++
+reports mimalloc's rounded usable size (10→16, 90→96, 1002→1024), Rust
+reports the requested size, and since the Rust bench also allocates through
+mimalloc, *physical* per-entry usage is the same on both sides (the
+"physical" column). The `set_used` gap is real, not accounting: both tables
+hold the same 32,783 slots, but `Vec::resize`'s doubling leaves ~23% spare
+capacity where libstdc++'s growth lands near-exact — an ordinary fixable
+overhead in the port. Process peak RSS: C++ 106.6 MB vs Rust 109.4 MB
+(±3%; dominated by the harness's pre-generated key vectors, not the set).
+
 ## Windows-specific findings
 
 The same matrix was originally run with Windows-native binaries (WinLibs
