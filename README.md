@@ -327,6 +327,29 @@ lives in the generic-vector lowering pass, which no flag tunes. On GCC only
 source changes fix it: native-width vectors (what OAHSet's hot path does with
 its 4-lane groups), `-mavx512f` hardware, or hand-written intrinsics.
 
+The exact mechanism inside GCC (pinpointed by a reviewer): the *veclower*
+pass, [`gcc/tree-vect-generic.cc`, `expand_vector_comparison`](https://forge.sourceware.org/gcc/gcc/src/commit/c1377cb693d79838e8ea5ea9aaabff45b39c6fd0/gcc/tree-vect-generic.cc#L421-L449).
+It first asks the target whether a vector-compare optab exists for the type's
+mode (`expand_vec_cmp_expr_p`) — a 256-bit compare on AVX2 passes and is left
+intact, which is why N=4 is clean; a 512-bit one fails, and the fallback is
+`expand_vector_piecewise`: element-by-element expansion — the literal source
+of the scalar `cmp/sete` blocks above. Note the wide vectors here come
+straight from the source's `vector_size` declarations, not from any
+auto-vectorization pass; veclower is simply the legalizer that inherits them.
+
+GCC can even announce this pessimization at build time — that same code path
+carries a warning hook. Verified on our probes:
+
+```
+$ g++ -O3 -march=native -Wvector-operation-performance -c asm_probe.cc
+simd_op.h:91: warning: vector condition will be expanded piecewise
+              [-Wvector-operation-performance]   # probe8 (512-bit) only
+$ # a probe4-only TU compiles with zero warnings
+```
+
+Adding `-Wvector-operation-performance` to a GCC build of SimdOp-style code
+turns this silent 3-30× cliff into a compile-time diagnostic.
+
 Two mitigating facts belong next to this finding: DragonflyDB officially
 builds with clang, so production never sees this; and the OAHSet hash table
 probes with `SimdOp<uint64_t, 4>` — exactly native width — so the wide-N
