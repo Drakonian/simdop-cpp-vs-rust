@@ -14,6 +14,30 @@ implementation with no struct padding at any N. The C++ side's remaining wins
 are clang rows in the cache-resident regimes (margins ≤ 10%) and stripped
 binary size.
 
+## Build flags
+
+Every measured binary in this README was built with these flags (the scripts
+in the repo are the source of truth: `bench-wsl.sh`, `cpp/oah/build-wsl.sh`,
+`oah-bench-wsl.sh`, `bench.ps1`):
+
+| binary | flags |
+|--------|-------|
+| C++ SimdOp bench (g++ / clang++) | `-O3 -march=native -std=c++20 -DNDEBUG` |
+| C++ OAHSet test suite | `-O2 -march=native -std=c++20` (no NDEBUG — asserts/DCHECKs active) |
+| C++ OAHSet google-bench + twin bench | `-O3 -march=native -std=c++20 -DNDEBUG` (+ `-lgtest -lgmock -lbenchmark -lmimalloc` / `-lmimalloc` for the twin) |
+| Rust, all benchmarks | `RUSTFLAGS="-C target-cpu=native"` + `cargo build --release`; release profile: `opt-level = 3`, `lto = "thin"`, `codegen-units = 1` |
+| Rust OAHSet twin bench | additionally `-C panic=abort` |
+| Windows-native C++ (bench.ps1) | as above plus `-static -Wa,-muse-unaligned-vector-move` (MinGW GCC workaround, see Windows findings) |
+
+Equivalences that keep the comparison fair: `-march=native` ↔
+`-C target-cpu=native` (same ISA, AVX2 on this machine); `-DNDEBUG` ↔ Rust
+release mode (asserts / `debug_assert!` compiled out in both); `-O3` ↔
+`opt-level = 3`. Rust tests run twice — with and without `target-cpu=native`
+— to cover both the scalar and AVX2 code paths. Neither C++ build uses
+`-flto`; the hot OAHSet/SimdOp paths are header-inline templates, so there is
+no cross-TU inlining for LTO to add, while Rust's thin-LTO covers the
+equivalent crate-internal boundary.
+
 ## Layout
 
 - `cpp/simd_op.h` — vendored copy of the DragonflyDB header (GCC/Clang vector
