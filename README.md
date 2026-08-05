@@ -216,41 +216,101 @@ Vec mask   = (v == needle_vec);   // lane-wise ==, all-ones/zeros per lane
 uint32_t m = movemask(mask);      // one bit per lane
 ```
 
-The type is wider than the machine, so the compiler must *lower* it. Clang
-and rustc split it into native halves — everything stays in registers
-(~6 instructions per 8 lanes, loads fused into the compares):
+The type is wider than the machine, so the compiler must *lower* it. The
+listings below are **verbatim compiler output** (only assembler directives
+stripped), reproducible from two one-function probes checked into the repo:
 
-```asm
-    vpbroadcastq ymm0, r8            ; needle (hoisted out of the loop)
-    vpcmpeqq  ymm1, ymm0, [rcx]      ; lanes 0..3, one instruction
-    vpcmpeqq  ymm2, ymm0, [rcx+32]   ; lanes 4..7
-    vmovmskpd eax,  ymm1
-    vmovmskpd r10d, ymm2
-    shl r10d, 4
-    or  eax, r10d                    ; 8-bit mask assembled
+```
+g++/clang++ -O3 -march=native -std=c++20 -S -masm=intel cpp/asm_probe.cc
+RUSTFLAGS='-C target-cpu=native' cargo rustc --release --example asm_probe \
+    -- --emit asm -C llvm-args=--x86-asm-syntax=intel
 ```
 
-GCC (13.3 and 16.1 alike) instead *scalarizes* the compare and routes the
-result through the stack (simplified from the actual disassembly):
+First the control case, `probe4` (N=4 — exactly native width). **All three
+compilers emit the same code**, g++ 13.3 included:
 
 ```asm
-    xor  ecx, ecx
-    cmp  [rax], r8          ; lane 0 == needle?  (scalar!)
-    sete cl
-    neg  rcx                ; 0 or all-ones mask
-    mov  [rsp], rcx         ; spill to stack
-    ; ...seven more identical blocks — fully unrolled, that's not the issue
-    vmovdqa ymm0, [rsp]     ; reload the spills AS A VECTOR  <- the killer
-    vmovmskpd eax, ymm0
+probe4:                                  ; g++ == clang++ == rustc
+    vmovq        xmm0, rsi
+    vpbroadcastq ymm0, xmm0
+    vpcmpeqq     ymm0, ymm0, [rdi]
+    vmovmskpd    eax, ymm0
+    vzeroupper
+    ret
 ```
 
-Two costs stack up: ~45 µops instead of ~6, and — dominant — a
-**store-to-load forwarding stall**: one 32-byte vector load wants data from
-four separate 8-byte stores still in the store buffer, which the forwarding
-hardware cannot stitch together, so the load waits ~12-15 cycles for the
-stores to retire. Per group, every iteration. That fixed per-group cost is
-why GCC's per-lane numbers *improve* with N (1.58 ns/lane at N=6 → 0.20 at
-N=64) while clang/Rust stay flat at ~0.06-0.08.
+Now `probe8` (N=8 → 512-bit vector on a 256-bit machine). clang 18 splits it
+into native halves — everything stays in registers:
+
+```asm
+probe8:                                  ; clang++ 18.1
+    vmovq        xmm0, rsi
+    vpbroadcastq ymm0, xmm0
+    vpcmpeqq     ymm1, ymm0, [rdi + 32]  ; lanes 4..7
+    vpcmpeqq     ymm0, ymm0, [rdi]       ; lanes 0..3
+    vmovmskpd    ecx, ymm0
+    vmovmskpd    eax, ymm1
+    shl          eax, 4
+    or           eax, ecx
+    vzeroupper
+    ret
+```
+
+rustc 1.97 splits it the same way and even fuses the two movemasks into one
+(pack + permute + a single `vmovmskps`) — one instruction shorter than clang:
+
+```asm
+probe8:                                  ; rustc 1.97
+    vmovq        xmm0, rsi
+    vpbroadcastq ymm0, xmm0
+    vpcmpeqq     ymm1, ymm0, [rdi + 32]
+    vpcmpeqq     ymm0, ymm0, [rdi]
+    vpackssdw    ymm0, ymm0, ymm1
+    vpermq       ymm0, ymm0, 216
+    vmovmskps    eax, ymm0
+    vzeroupper
+    ret
+```
+
+g++ 13.3 *scalarizes* the compare and routes the result through the stack
+(lanes 2..6 elided — they are byte-identical repeats; note the vector reload
+starting while later lanes are still being stored):
+
+```asm
+probe8:                                  ; g++ 13.3 (same shape on 16.1)
+    xor     ecx, ecx
+    cmp     QWORD PTR [rdi], rsi         ; lane 0 == needle?  (scalar!)
+    sete    cl
+    neg     rcx                          ; 0 or all-ones mask
+    mov     QWORD PTR -120[rsp], rcx     ; spill to stack
+    xor     ecx, ecx
+    cmp     QWORD PTR 8[rdi], rsi        ; lane 1 ...
+    sete    cl
+    neg     rcx
+    mov     QWORD PTR -112[rsp], rcx
+    ; ... lanes 2..6: five more identical 5-instruction blocks ...
+    vmovapd ymm0, YMMWORD PTR -120[rsp]  ; reload spills AS A VECTOR <- killer
+    vmovmskpd edx, ymm0
+    cmp     QWORD PTR 56[rdi], rsi       ; lane 7
+    sete    al
+    movzx   eax, al
+    neg     rax
+    mov     QWORD PTR -64[rsp], rax
+    vmovapd ymm1, YMMWORD PTR -88[rsp]   ; second reload
+    vmovmskpd eax, ymm1
+    sal     eax, 4
+    or      eax, edx
+    vzeroupper
+    ret
+```
+
+Two costs stack up: ~48 instructions instead of clang's 10 (rustc's 9), and —
+dominant — a **store-to-load forwarding stall**: each 32-byte vector reload
+wants data from four separate 8-byte stores still in the store buffer, which
+the forwarding hardware cannot stitch together, so the load waits ~12-15
+cycles for the stores to retire. Per group, every iteration. That fixed
+per-group cost is why GCC's per-lane numbers *improve* with N (1.58 ns/lane
+at N=6 → 0.20 at N=64) while clang/Rust stay flat at ~0.06-0.08.
 
 At N=4 the vector is exactly native width, no lowering decision exists, and
 GCC emits the same `vpcmpeqq` + `vmovmskpd` as clang — and benchmarks
