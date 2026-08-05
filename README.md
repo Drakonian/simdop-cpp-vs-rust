@@ -205,6 +205,73 @@ Takeaways:
   0.065 at L2); the opt realization removes it (**0.061** — fastest) and
   matches the baseline everywhere else.
 
+## Anatomy of the GCC slowdown
+
+The header asks the compiler for a vector type of arbitrary width:
+
+```cpp
+// N=8 lanes -> vector_size(64) = 512 bits, but AVX2 registers are 256-bit.
+using Vec __attribute__((vector_size(64))) = uint64_t;
+Vec mask   = (v == needle_vec);   // lane-wise ==, all-ones/zeros per lane
+uint32_t m = movemask(mask);      // one bit per lane
+```
+
+The type is wider than the machine, so the compiler must *lower* it. Clang
+and rustc split it into native halves — everything stays in registers
+(~6 instructions per 8 lanes, loads fused into the compares):
+
+```asm
+    vpbroadcastq ymm0, r8            ; needle (hoisted out of the loop)
+    vpcmpeqq  ymm1, ymm0, [rcx]      ; lanes 0..3, one instruction
+    vpcmpeqq  ymm2, ymm0, [rcx+32]   ; lanes 4..7
+    vmovmskpd eax,  ymm1
+    vmovmskpd r10d, ymm2
+    shl r10d, 4
+    or  eax, r10d                    ; 8-bit mask assembled
+```
+
+GCC (13.3 and 16.1 alike) instead *scalarizes* the compare and routes the
+result through the stack (simplified from the actual disassembly):
+
+```asm
+    xor  ecx, ecx
+    cmp  [rax], r8          ; lane 0 == needle?  (scalar!)
+    sete cl
+    neg  rcx                ; 0 or all-ones mask
+    mov  [rsp], rcx         ; spill to stack
+    ; ...seven more identical blocks — fully unrolled, that's not the issue
+    vmovdqa ymm0, [rsp]     ; reload the spills AS A VECTOR  <- the killer
+    vmovmskpd eax, ymm0
+```
+
+Two costs stack up: ~45 µops instead of ~6, and — dominant — a
+**store-to-load forwarding stall**: one 32-byte vector load wants data from
+four separate 8-byte stores still in the store buffer, which the forwarding
+hardware cannot stitch together, so the load waits ~12-15 cycles for the
+stores to retire. Per group, every iteration. That fixed per-group cost is
+why GCC's per-lane numbers *improve* with N (1.58 ns/lane at N=6 → 0.20 at
+N=64) while clang/Rust stay flat at ~0.06-0.08.
+
+At N=4 the vector is exactly native width, no lowering decision exists, and
+GCC emits the same `vpcmpeqq` + `vmovmskpd` as clang — and benchmarks
+identically. The failing scenario is precisely: *explicit generic-vector
+types wider than the target's registers* (512-bit on an AVX2 machine; 256-bit
+on an SSE-only build would fail the same way). Loop auto-vectorization —
+GCC's usual strength — is never involved: the vectors in this code are
+explicit.
+
+`-funroll-loops` does not help — measured: N=6 1.577→1.698, N=8 1.184→1.250,
+N=16 0.420→0.440 ns/lane (noise-level changes, collapse intact). The lanes
+were already fully unrolled by `-O3`'s complete unrolling; the pathology
+lives in the generic-vector lowering pass, which no flag tunes. On GCC only
+source changes fix it: native-width vectors (what OAHSet's hot path does with
+its 4-lane groups), `-mavx512f` hardware, or hand-written intrinsics.
+
+Two mitigating facts belong next to this finding: DragonflyDB officially
+builds with clang, so production never sees this; and the OAHSet hash table
+probes with `SimdOp<uint64_t, 4>` — exactly native width — so the wide-N
+configs are a stress test of the primitive, not the table's real workload.
+
 ## The optimized Rust version (`rust/src/opt.rs`)
 
 Profiling the baseline showed exactly one real weakness: at N=64 LLVM refused
